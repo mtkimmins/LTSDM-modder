@@ -37,8 +37,51 @@ Run in Node against the builder extracted from `web/script.js`:
 - Building with `blank-audio.bin` reproduces `compact-testing-base.bin` byte-for-byte **except 2 bytes**: offsets 0 and 2, the magic bytes (`1a 00 0c 00` vs `00 00 00 00`) — which Mike tested as functionally irrelevant.
 - `buildOneRegionBin` returns `null` (and Compile Data logs an error and downloads nothing) when frame 1 has no encoded audio.
 
+## Capacity and the #21 builder (`web/script.js`, `buildTwelveRegionBin`)
+
+Capacity limits, recorded as part of finishing #21 (the issue asked for
+the real numbers):
+
+- The cartridge is 1,048,576 bytes total. Segment 1 takes 108 bytes, so
+  1,048,468 bytes are left for audio + lights.
+- There is **no fixed per-region cap** in this layout — regions are
+  sequential, so only the total matters. A single region could hold at
+  most 1,048,462 bytes of `.a18` plus its 6-byte light table, which is
+  about 524 seconds of audio at 16 kbps (1,048,462 / 40 bytes per frame
+  = 26,211 frames × 20 ms).
+- Summary-panel totals on a successful compile: template 108 bytes,
+  audio = sum of the `.a18` lengths, lights = 6 bytes per populated
+  region, total = template + audio + lights. The remaining `0xFF` fill
+  is not counted as data. The Total counter shows that data total; the
+  1,048,576-byte figure is the cartridge capacity, not the data total.
+
+Ratadon test case (12 segmented files, `data/audio/ratadon/r1.a18`–`r12.a18`):
+
+- Audio 361,712 bytes, lights 72 bytes, template 108 bytes,
+  total 361,892 bytes, `0xFF` fill 686,684 bytes.
+- The builder output is byte-for-byte identical to the `ratadon.ltsdm`
+  emailed to Mike on 2026-12-06 (same layout, built locally from the
+  same files). With only frame 1 populated it is byte-for-byte
+  identical to the emailed `ratadon-region1.bin` — the #20 one-region
+  template is the 12-region builder with one region populated.
+
+Overflow behaviour (verified in Node, extracted builder):
+
+- If template + audio + lights exceeds 1,048,576 bytes, the builder
+  throws **before writing anything** — no truncated file is produced
+  and nothing is downloaded. The Compile Data button shows the error
+  in an alert and logs it.
+- Test: frame 5 replaced with a 900,000-byte `.a18` gives a total of
+  1,213,046 bytes, 164,470 bytes over capacity; the error names frame 7
+  (37,692 bytes) as the first frame that pushes the running total over,
+  which is correct — frame 5 alone (running total 980,298 bytes) does
+  not overflow, frame 6 takes it to 1,022,470, and frame 7 to 1,060,162.
+- Frames with no encoded audio yet keep their audio pointer on Region 1
+  (never a dangling pointer, regions never renumbered).
+
 ## Still unverified
 
 - The meaning of magic byte 2 (varies `0x0B`–`0x58` across official dumps) is unknown; `0x0C` from `sine-test-mvp.bin` is used as the default.
 - A one-region `.BIN` built by this code has not yet been flashed / played on the projector — that is the real-world check for #20's done-when, to be done by Mike with a known WAV (Ratadon Region 1: expect the `.a18` bytes in the `.BIN` to match the pre-encoded `.a18`).
+- A 12-region `.BIN` built by this code has not yet been flashed / played on the projector either — the same real-world check applies to #21, with the Ratadon 12-region file.
 - The Python oracle `src/ltsdm_compiler.py` does **not** match this layout (12-entry pointer table, raw PCM at offset 48, no Segment 1) and must not be used as the reference for `.BIN` assembly; the golden files above are the reference.
