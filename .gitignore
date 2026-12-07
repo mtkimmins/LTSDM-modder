@@ -205,3 +205,9 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+# WASM build outputs (LTSDM-modder web/a1800, issue #14)
+# Built locally with `wasm-pack build --target web --dev` in web/a1800;
+# not committed, rebuild after cloning.
+web/a1800/pkg/
+web/a1800/target/
