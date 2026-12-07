@@ -1,3 +1,14 @@
+// A1800 WASM encoder (issue #14): built locally with
+// `wasm-pack build --target web --dev` in web/a1800.
+// pkg/ is a build output and is not committed (see .gitignore).
+import init, { encode_pcm } from './a1800/pkg/a1800_wasm.js';
+
+// Start the WASM load once; each upload awaits this before encoding.
+const wasmReady = init().catch((err) => {
+    console.error('WASM failed to load', err);
+    throw err;
+});
+
 //////////////////////////////////////////
 //      CONSTANTS
 //////////////////////////////////////////
@@ -134,6 +145,18 @@ frame_elements.forEach((frame) => {
             let monoBuffer = audioBuffer;
             if (audioBuffer.numberOfChannels > 1) {
                 monoBuffer = audioContext.createBuffer(1, audioBuffer.length, audioBuffer.sampleRate);
+                const monoData = monoBuffer.getChannelData(0);
+                const channelData = [];
+                for (let c = 0; c < audioBuffer.numberOfChannels; c++) {
+                    channelData.push(audioBuffer.getChannelData(c));
+                }
+                for (let i = 0; i < audioBuffer.length; i++) {
+                    let sum = 0;
+                    for (let c = 0; c < channelData.length; c++) {
+                        sum += channelData[c][i];
+                    }
+                    monoData[i] = sum / channelData.length;
+                }
             }
             //turn monoBuffer into 16-bit signed integer PCM data
             const samples = monoBuffer.getChannelData(0);
@@ -171,6 +194,39 @@ frame_elements.forEach((frame) => {
             //stashes the std-wav PCM for later
             //Please copy this before you manipulate it
             frame.ArrayBuffer = buffer;
+
+            //show the std-PCM size for this frame
+            const stdPcmSize = frame.querySelector(".std-pcm-size");
+            if (stdPcmSize) {
+                stdPcmSize.textContent = buffer.byteLength;
+            }
+
+            //chain to A1800 (issue #14): strip the 44-byte WAV header,
+            //encode the 16-bit PCM samples, store the .a18 and download it.
+            //A failure here must not break the upload / std-WAV path above.
+            try {
+                await wasmReady;
+                const pcm = new Int16Array(buffer.slice(44));
+                const a18 = encode_pcm(pcm);
+                frame.A1800 = a18;
+                const a1800Size = frame.querySelector(".a1800-size");
+                if (a1800Size) {
+                    a1800Size.textContent = a18.length;
+                }
+                const a18Blob = new Blob([a18], { type: 'application/octet-stream' });
+                const a18Url = URL.createObjectURL(a18Blob);
+                const a18Link = document.createElement('a');
+                a18Link.href = a18Url;
+                a18Link.download = audioInput.files[0].name.replace(/\.wav$/i, '.a18');
+                a18Link.click();
+                URL.revokeObjectURL(a18Url);
+            } catch (err) {
+                console.error('A1800 encode failed for frame ' + frame.id, err);
+                const a1800Size = frame.querySelector(".a1800-size");
+                if (a1800Size) {
+                    a1800Size.textContent = 'Failed';
+                }
+            }
 
             // Needed for getting the LENGTH
             let audioElement = document.createElement("audio");
