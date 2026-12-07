@@ -32,7 +32,7 @@ const audioInput = document.getElementById("audio-input");
 //summary bar stuff
 
 //////////////////////////////////////////
-//      ONE-REGION .BIN (issue #20)
+//      TWELVE-REGION .BIN (issues #20, #21)
 //////////////////////////////////////////
 // .BIN anatomy — Mike, 2026-12-06, tested by him, and verified here
 // against golden files in LTSDM_hack (PokeyPuppyGS-F.bin, an official
@@ -42,21 +42,38 @@ const audioInput = document.getElementById("audio-input");
 //   = 108 bytes (0x6C). Pointer count is 2 + (12 * 2) = 26:
 //   2 test pointers that never run, 12 audio regions, 12 test audios.
 // - Region 1 starts right after Segment 1, at offset 108 (0x6C).
+//   Regions follow one after another, in frame order, each region
+//   starting where the previous one ended.
 // - A region in the .BIN is the FULL .a18 file WITH its 6-byte header
 //   (at 0x6C in the golden files the .a18 header is present, e.g.
 //   Pokey `ca 23 00 00 80 3e`, sine `28 00 00 00 80 3e`), followed by
 //   a 6-byte blank light table (start/stop codes only).
+// - Pointer table: indices 0-1 (test) point to Region 1, indices
+//   2-13 point to the 12 audio regions in order, indices 14-25
+//   (test) point to Region 1. A frame with no encoded audio yet has
+//   its audio pointer set to Region 1 too — never a dangling pointer,
+//   and regions are never renumbered to fill a gap.
 // - Remaining space after the regions is filled with 0xFF, not 0x00.
 // - compact-testing-base.bin proves the one-region template: all 26
-//   pointers = 0x6C, then .a18 + blank lights, then 0xFF fill.
+//   pointers = 0x6C, then .a18 + blank lights, then 0xFF fill. The
+//   12-region builder below generalises it: with only frame 1
+//   populated it produces exactly that template.
 // Magic bytes: first byte is 0x1A in every official dump; the third
 // byte varies across official dumps (0x0B-0x58), 0x0C is from
 // sine-test-mvp.bin, and 00 00 00 00 also functions (Mike, tested).
+// Capacity (issue #21): the cartridge is 1,048,576 bytes total.
+// Segment 1 takes 108 bytes, so 1,048,468 bytes are left for audio +
+// lights. There is no fixed per-region cap in this layout — regions
+// are sequential, so only the total matters. A single region could
+// hold at most 1,048,462 bytes of .a18 + its 6-byte light table
+// (about 524 seconds of audio at 16 kbps). See docs/validation.md.
 const CARTRIDGE_SIZE = 1048576;
 const POINTER_COUNT = 26;
 const SEGMENT_1_MAGIC = [0x1a, 0x00, 0x0c, 0x00];
 const REGION_1_OFFSET = 0x6c; // 108 = 4 magic + 26 * 4 pointer bytes
+const SEGMENT_1_SIZE = REGION_1_OFFSET; // Segment 1 is 108 bytes
 const BLANK_LIGHTS = [0x04, 0xf0, 0x00, 0x04, 0xf1, 0x00]; // blank-lights.bin
+const LIGHT_TABLE_SIZE = BLANK_LIGHTS.length; // 6 bytes per region
 
 //////////////////////////////////////////
 //      VARIABLES
@@ -69,38 +86,137 @@ let frame_elements = [];
 //      EVENT LISTENERS
 ///////////////////////////////////////////
 //compiling
-//VERIFIED (issue #20): build a one-region .BIN from frame 1 and download it.
-//Returns null when frame 1 has no encoded audio yet.
-function buildOneRegionBin(frame) {
-    if (!frame || !frame.A1800) {
-        return null;
+//VERIFIED (issue #21): totals for a 12-region .BIN, before anything
+//is written. template = Segment 1 (108 bytes); audio = the sum of
+//the .a18 lengths; lights = 6 bytes per populated region; total is
+//their sum. The remaining 0xFF fill is not counted as data, and the
+//1,048,576-byte cartridge size is the capacity, not the data total.
+function computeBinTotals(frames) {
+    const populated = frames.slice(0, 12).filter((frame) => frame && frame.A1800);
+    const audioBytes = populated.reduce((sum, frame) => sum + frame.A1800.length, 0);
+    const lightsBytes = populated.length * LIGHT_TABLE_SIZE;
+    const templateBytes = SEGMENT_1_SIZE;
+    return {
+        populatedCount: populated.length,
+        audioBytes: audioBytes,
+        lightsBytes: lightsBytes,
+        templateBytes: templateBytes,
+        totalBytes: templateBytes + audioBytes + lightsBytes
+    };
+}
+
+//VERIFIED (issue #21): build a 12-region .BIN from frames 1-12.
+//Returns { bin, totals }. Throws an Error on capacity overflow —
+//never a truncated file. Frames with no encoded audio yet keep
+//their audio pointer on Region 1 (see the anatomy comment above).
+//This generalises the #20 one-region builder: with only frame 1
+//populated it produces exactly the compact-testing-base template.
+function buildTwelveRegionBin(frames) {
+    const totals = computeBinTotals(frames);
+    if (totals.totalBytes > CARTRIDGE_SIZE) {
+        // Find the first frame that pushes the running total over the
+        // cartridge size, so the error can name it.
+        let running = SEGMENT_1_SIZE;
+        let overflowFrame = null;
+        let overflowFrameBytes = 0;
+        for (let i = 0; i < 12; i++) {
+            const frame = frames[i];
+            if (!frame || !frame.A1800) {
+                continue;
+            }
+            running += frame.A1800.length + LIGHT_TABLE_SIZE;
+            if (running > CARTRIDGE_SIZE && overflowFrame === null) {
+                overflowFrame = i + 1;
+                overflowFrameBytes = frame.A1800.length + LIGHT_TABLE_SIZE;
+            }
+        }
+        const overflow = totals.totalBytes - CARTRIDGE_SIZE;
+        throw new Error(
+            'Capacity overflow: the 12 regions need ' + totals.totalBytes +
+            ' bytes (template ' + totals.templateBytes + ' + audio ' +
+            totals.audioBytes + ' + lights ' + totals.lightsBytes +
+            '), which is ' + overflow + ' bytes over the ' + CARTRIDGE_SIZE +
+            '-byte cartridge. Frame ' + overflowFrame + ' (' +
+            overflowFrameBytes + ' bytes) is the first frame that pushes ' +
+            'it over. Shorten or remove audio and compile again — ' +
+            'nothing was written or downloaded.'
+        );
     }
     const bin = new Uint8Array(CARTRIDGE_SIZE);
     bin.fill(0xff); // remaining space is 0xFF, not 0x00
     const view = new DataView(bin.buffer);
     // Segment 1 magic numbers (4 bytes)
     SEGMENT_1_MAGIC.forEach((byte, i) => view.setUint8(i, byte));
-    // Pointer table: 26 little-endian pointers, all to Region 1 (0x6C).
-    // 2 test pointers + 12 audio + 12 test audios, per Mike's anatomy;
-    // in a one-region file every pointer links to Region 1, exactly as
-    // compact-testing-base.bin does.
-    for (let i = 0; i < POINTER_COUNT; i++) {
-        view.setUint32(4 + i * 4, REGION_1_OFFSET, true);
+    // Lay the regions out in frame order, starting at Region 1.
+    const regionOffsets = [];
+    let offset = REGION_1_OFFSET;
+    for (let i = 0; i < 12; i++) {
+        const frame = frames[i];
+        if (frame && frame.A1800) {
+            regionOffsets.push(offset);
+            // The FULL .a18 WITH its 6-byte header, then blank lights.
+            bin.set(frame.A1800, offset);
+            bin.set(BLANK_LIGHTS, offset + frame.A1800.length);
+            offset += frame.A1800.length + LIGHT_TABLE_SIZE;
+        } else {
+            // No audio in this frame yet: point at Region 1, do not
+            // renumber the regions after it.
+            regionOffsets.push(REGION_1_OFFSET);
+        }
     }
-    // Region 1: the FULL .a18 WITH its 6-byte header, then blank lights.
-    bin.set(frame.A1800, REGION_1_OFFSET);
-    bin.set(BLANK_LIGHTS, REGION_1_OFFSET + frame.A1800.length);
-    return bin;
+    // Pointer table: 26 little-endian pointers. 0-1 test -> Region 1,
+    // 2-13 the 12 audio regions in order, 14-25 test -> Region 1.
+    for (let i = 0; i < POINTER_COUNT; i++) {
+        let target;
+        if (i < 2 || i >= 14) {
+            target = REGION_1_OFFSET;
+        } else {
+            target = regionOffsets[i - 2];
+        }
+        view.setUint32(4 + i * 4, target, true);
+    }
+    return { bin: bin, totals: totals };
+}
+
+//VERIFIED (issue #21): show the summary-panel totals for the .BIN
+//that was just compiled. The Total counter shows the data total
+//(template + audio + lights); the 1,048,576-byte figure is the
+//cartridge capacity, not the data total.
+function updateSummaryTotals(totals) {
+    const setCounter = (id, bytes) => {
+        const counter = document.getElementById(id);
+        if (counter && counter.children[1]) {
+            counter.children[1].textContent = bytes + ' Bytes';
+        }
+    };
+    setCounter('template-data-counter', totals.templateBytes);
+    setCounter('audio-data-counter', totals.audioBytes);
+    setCounter('light-data-counter', totals.lightsBytes);
+    setCounter('total-data-counter', totals.totalBytes);
+}
+
+//VERIFIED (issue #21): a capacity error must be visible, never a
+//silent truncation and never a half-written download.
+function showCompileError(message) {
+    console.error('Compile Data: ' + message);
+    alert('Compile Data failed.\n\n' + message);
 }
 
 function compileLTSDM() {
     const frame1 = frame_elements[0];
-    const bin = buildOneRegionBin(frame1);
-    if (!bin) {
+    if (!frame1 || !frame1.A1800) {
         console.error('Compile Data: frame 1 has no encoded audio yet — upload a WAV to frame 1 first.');
         return;
     }
-    const blob = new Blob([bin], { type: 'application/octet-stream' });
+    let result;
+    try {
+        result = buildTwelveRegionBin(frame_elements);
+    } catch (err) {
+        showCompileError(err.message);
+        return;
+    }
+    updateSummaryTotals(result.totals);
+    const blob = new Blob([result.bin], { type: 'application/octet-stream' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
@@ -111,7 +227,11 @@ function compileLTSDM() {
     link.download = baseName + '.bin';
     link.click();
     URL.revokeObjectURL(url);
-    console.log('Compiled one-region .BIN:', bin.length, 'bytes');
+    console.log('Compiled 12-region .BIN:', result.bin.length, 'bytes',
+        '(template ' + result.totals.templateBytes + ' + audio ' +
+        result.totals.audioBytes + ' + lights ' + result.totals.lightsBytes +
+        ' = ' + result.totals.totalBytes + ' data bytes, ' +
+        result.totals.populatedCount + ' of 12 regions populated)');
 };
 function compileSVG(){};
 function compilePDF(){};
@@ -181,7 +301,7 @@ function initializeLTSDMElements() {};
 generateFrameElements();
 addFrameElements();
 
-//Compile Data to .LTSDM (issue #20): one-region .BIN from frame 1.
+//Compile Data to .LTSDM (issues #20, #21): 12-region .BIN from frames 1-12.
 compileLTSDMButton.addEventListener("click", compileLTSDM);
 
 //Initialize the AudioContext
