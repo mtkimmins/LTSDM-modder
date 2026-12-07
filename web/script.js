@@ -1,7 +1,7 @@
 // A1800 WASM encoder (issue #14): built locally with
 // `wasm-pack build --target web --dev` in web/a1800.
 // pkg/ is a build output and is not committed (see .gitignore).
-import init, { encode_pcm } from './a1800/pkg/a1800_wasm.js';
+import init, { encode_pcm } from './a1800/pkg/a1800.js';
 
 // Start the WASM load once; each upload awaits this before encoding.
 const wasmReady = init().catch((err) => {
