@@ -32,6 +32,33 @@ const audioInput = document.getElementById("audio-input");
 //summary bar stuff
 
 //////////////////////////////////////////
+//      ONE-REGION .BIN (issue #20)
+//////////////////////////////////////////
+// .BIN anatomy — Mike, 2026-12-06, tested by him, and verified here
+// against golden files in LTSDM_hack (PokeyPuppyGS-F.bin, an official
+// cartridge dump; sine-test-mvp.bin and compact-testing-base.bin,
+// confirmed MVPs):
+// - Segment 1 = 4 magic bytes + 26 x 4-byte little-endian pointers
+//   = 108 bytes (0x6C). Pointer count is 2 + (12 * 2) = 26:
+//   2 test pointers that never run, 12 audio regions, 12 test audios.
+// - Region 1 starts right after Segment 1, at offset 108 (0x6C).
+// - A region in the .BIN is the FULL .a18 file WITH its 6-byte header
+//   (at 0x6C in the golden files the .a18 header is present, e.g.
+//   Pokey `ca 23 00 00 80 3e`, sine `28 00 00 00 80 3e`), followed by
+//   a 6-byte blank light table (start/stop codes only).
+// - Remaining space after the regions is filled with 0xFF, not 0x00.
+// - compact-testing-base.bin proves the one-region template: all 26
+//   pointers = 0x6C, then .a18 + blank lights, then 0xFF fill.
+// Magic bytes: first byte is 0x1A in every official dump; the third
+// byte varies across official dumps (0x0B-0x58), 0x0C is from
+// sine-test-mvp.bin, and 00 00 00 00 also functions (Mike, tested).
+const CARTRIDGE_SIZE = 1048576;
+const POINTER_COUNT = 26;
+const SEGMENT_1_MAGIC = [0x1a, 0x00, 0x0c, 0x00];
+const REGION_1_OFFSET = 0x6c; // 108 = 4 magic + 26 * 4 pointer bytes
+const BLANK_LIGHTS = [0x04, 0xf0, 0x00, 0x04, 0xf1, 0x00]; // blank-lights.bin
+
+//////////////////////////////////////////
 //      VARIABLES
 /////////////////////////////////////////
 let image_lock = false;
@@ -42,7 +69,50 @@ let frame_elements = [];
 //      EVENT LISTENERS
 ///////////////////////////////////////////
 //compiling
-function compileLTSDM(){};
+//VERIFIED (issue #20): build a one-region .BIN from frame 1 and download it.
+//Returns null when frame 1 has no encoded audio yet.
+function buildOneRegionBin(frame) {
+    if (!frame || !frame.A1800) {
+        return null;
+    }
+    const bin = new Uint8Array(CARTRIDGE_SIZE);
+    bin.fill(0xff); // remaining space is 0xFF, not 0x00
+    const view = new DataView(bin.buffer);
+    // Segment 1 magic numbers (4 bytes)
+    SEGMENT_1_MAGIC.forEach((byte, i) => view.setUint8(i, byte));
+    // Pointer table: 26 little-endian pointers, all to Region 1 (0x6C).
+    // 2 test pointers + 12 audio + 12 test audios, per Mike's anatomy;
+    // in a one-region file every pointer links to Region 1, exactly as
+    // compact-testing-base.bin does.
+    for (let i = 0; i < POINTER_COUNT; i++) {
+        view.setUint32(4 + i * 4, REGION_1_OFFSET, true);
+    }
+    // Region 1: the FULL .a18 WITH its 6-byte header, then blank lights.
+    bin.set(frame.A1800, REGION_1_OFFSET);
+    bin.set(BLANK_LIGHTS, REGION_1_OFFSET + frame.A1800.length);
+    return bin;
+}
+
+function compileLTSDM() {
+    const frame1 = frame_elements[0];
+    const bin = buildOneRegionBin(frame1);
+    if (!bin) {
+        console.error('Compile Data: frame 1 has no encoded audio yet — upload a WAV to frame 1 first.');
+        return;
+    }
+    const blob = new Blob([bin], { type: 'application/octet-stream' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    const nameEl = frame1.querySelector('.file-name');
+    const baseName = nameEl && nameEl.textContent !== '---.audio'
+        ? nameEl.textContent.replace(/\.wav$/i, '')
+        : 'region1';
+    link.download = baseName + '.bin';
+    link.click();
+    URL.revokeObjectURL(url);
+    console.log('Compiled one-region .BIN:', bin.length, 'bytes');
+};
 function compileSVG(){};
 function compilePDF(){};
 function compileFull(){};
@@ -110,6 +180,9 @@ function initializeLTSDMElements() {};
 //Populate the frame elements
 generateFrameElements();
 addFrameElements();
+
+//Compile Data to .LTSDM (issue #20): one-region .BIN from frame 1.
+compileLTSDMButton.addEventListener("click", compileLTSDM);
 
 //Initialize the AudioContext
 let audioContext = new AudioContext({ sampleRate: 16000 });
