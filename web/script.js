@@ -47,33 +47,50 @@ const audioInput = document.getElementById("audio-input");
 // - A region in the .BIN is the FULL .a18 file WITH its 6-byte header
 //   (at 0x6C in the golden files the .a18 header is present, e.g.
 //   Pokey `ca 23 00 00 80 3e`, sine `28 00 00 00 80 3e`), followed by
-//   a 6-byte blank light table (start/stop codes only).
+//   a generated lights-off table (see buildLightsOffTable below).
+//   The .a18 size field is written with the official convention,
+//   frame_bytes + 2, so the light table lands at pointer + field + 4
+//   (verified on all 132 official story regions). The stored
+//   frame.A1800 itself is not mutated; the +2 is applied to the
+//   bytes as written into the .BIN.
+// - A blank 6-byte light table (start/stop codes only, the old
+//   blank-lights.bin template) CRASHES the projector: the firmware
+//   reads past the end of a short table into the next region's
+//   bytes (projector tests 2026-12-06 to 2026-12-12 — blank tables
+//   crashed Ratadon and official Pokey audio; a ~1-tick-per-frame
+//   generated table crashed at the region transition; the
+//   8-ticks-per-frame table below played perfectly, including an
+//   82.5-second region). Every region therefore gets a generated
+//   lights-off table proportional to its audio length.
 // - Pointer table: indices 0-1 (test) point to Region 1, indices
 //   2-13 point to the 12 audio regions in order, indices 14-25
 //   (test) point to Region 1. A frame with no encoded audio yet has
 //   its audio pointer set to Region 1 too — never a dangling pointer,
 //   and regions are never renumbered to fill a gap.
 // - Remaining space after the regions is filled with 0xFF, not 0x00.
-// - compact-testing-base.bin proves the one-region template: all 26
-//   pointers = 0x6C, then .a18 + blank lights, then 0xFF fill. The
-//   12-region builder below generalises it: with only frame 1
-//   populated it produces exactly that template.
+// - compact-testing-base.bin proves the one-region template shape:
+//   all 26 pointers = 0x6C, then .a18 + light table, then 0xFF fill.
+//   The 12-region builder below generalises it: with only frame 1
+//   populated all 26 pointers point to Region 1 (its light table is
+//   the generated long off-table, not the blank pair).
 // Magic bytes: first byte is 0x1A in every official dump; the third
 // byte varies across official dumps (0x0B-0x58), 0x0C is from
 // sine-test-mvp.bin, and 00 00 00 00 also functions (Mike, tested).
 // Capacity (issue #21): the cartridge is 1,048,576 bytes total.
 // Segment 1 takes 108 bytes, so 1,048,468 bytes are left for audio +
 // lights. There is no fixed per-region cap in this layout — regions
-// are sequential, so only the total matters. A single region could
-// hold at most 1,048,462 bytes of .a18 + its 6-byte light table
-// (about 524 seconds of audio at 16 kbps). See docs/validation.md.
+// are sequential, so only the total matters. The generated light
+// table costs 6 bytes per audio frame against 40 bytes of audio
+// (~15% overhead), plus 4 fixed bytes per region, so each frame
+// costs 46 bytes all-in. A single region could hold at most 22,792
+// frames (about 456 seconds of audio at 16 kbps). See
+// docs/validation.md.
 const CARTRIDGE_SIZE = 1048576;
 const POINTER_COUNT = 26;
 const SEGMENT_1_MAGIC = [0x1a, 0x00, 0x0c, 0x00];
 const REGION_1_OFFSET = 0x6c; // 108 = 4 magic + 26 * 4 pointer bytes
 const SEGMENT_1_SIZE = REGION_1_OFFSET; // Segment 1 is 108 bytes
-const BLANK_LIGHTS = [0x04, 0xf0, 0x00, 0x04, 0xf1, 0x00]; // blank-lights.bin
-const LIGHT_TABLE_SIZE = BLANK_LIGHTS.length; // 6 bytes per region
+const LIGHT_TICKS_PER_FRAME = 8; // projector-verified 2026-12-12
 
 //////////////////////////////////////////
 //      VARIABLES
@@ -86,15 +103,60 @@ let frame_elements = [];
 //      EVENT LISTENERS
 ///////////////////////////////////////////
 //compiling
+//VERIFIED (projector, 2026-12-12): generated lights-off table for
+//one region, at 8 ticks per audio frame. Entry format decoded from
+//the official dumps: entries are [duration][(opcode, value) x
+//duration/4]; 0xf0 = all lights off, 0xf1 = end; a trailing 0x00
+//pad byte appears when the entry count is odd (144/144 official
+//tables). So the table is repeated [0x04, 0xf0, 0x00] off entries,
+//then one [0x04, 0xf1, 0x00] end entry, then the pad if needed.
+//A blank start/stop-only table crashes the projector (the firmware
+//reads past the end of a short table); this long table played
+//perfectly in the genoff-long Ratadon test and the 82.5-second RFM
+//test, transitions included. Real light shows (#22) replace this
+//placeholder later; until then lights simply stay off.
+function audioFrameCount(a1800) {
+    // .a18 = 6-byte header + 40-byte frames at 16 kbps.
+    return Math.floor((a1800.length - 6) / 40);
+}
+
+function lightTableSize(a1800) {
+    // n_off = ceil(8 * frames / 4) = 2 * frames off entries at
+    // 3 bytes each, + 3-byte end entry, + 1 pad byte (entry count
+    // 2 * frames + 1 is always odd, so the pad always applies).
+    return 6 * audioFrameCount(a1800) + 4;
+}
+
+function buildLightsOffTable(a1800) {
+    const frames = audioFrameCount(a1800);
+    const offEntries = Math.ceil(LIGHT_TICKS_PER_FRAME * frames / 4);
+    const entryCount = offEntries + 1; // + the end entry
+    const table = new Uint8Array(lightTableSize(a1800));
+    let pos = 0;
+    for (let i = 0; i < offEntries; i++) {
+        table[pos++] = 0x04;
+        table[pos++] = 0xf0; // all lights off
+        table[pos++] = 0x00;
+    }
+    table[pos++] = 0x04;
+    table[pos++] = 0xf1; // end
+    table[pos++] = 0x00;
+    if (entryCount % 2 === 1) {
+        table[pos++] = 0x00; // pad: odd entry count (official rule)
+    }
+    return table;
+}
+
 //VERIFIED (issue #21): totals for a 12-region .BIN, before anything
 //is written. template = Segment 1 (108 bytes); audio = the sum of
-//the .a18 lengths; lights = 6 bytes per populated region; total is
-//their sum. The remaining 0xFF fill is not counted as data, and the
-//1,048,576-byte cartridge size is the capacity, not the data total.
+//the .a18 lengths; lights = the sum of the generated light-table
+//sizes; total is their sum. The remaining 0xFF fill is not counted
+//as data, and the 1,048,576-byte cartridge size is the capacity,
+//not the data total.
 function computeBinTotals(frames) {
     const populated = frames.slice(0, 12).filter((frame) => frame && frame.A1800);
     const audioBytes = populated.reduce((sum, frame) => sum + frame.A1800.length, 0);
-    const lightsBytes = populated.length * LIGHT_TABLE_SIZE;
+    const lightsBytes = populated.reduce((sum, frame) => sum + lightTableSize(frame.A1800), 0);
     const templateBytes = SEGMENT_1_SIZE;
     return {
         populatedCount: populated.length,
@@ -105,12 +167,15 @@ function computeBinTotals(frames) {
     };
 }
 
-//VERIFIED (issue #21): build a 12-region .BIN from frames 1-12.
-//Returns { bin, totals }. Throws an Error on capacity overflow —
-//never a truncated file. Frames with no encoded audio yet keep
-//their audio pointer on Region 1 (see the anatomy comment above).
-//This generalises the #20 one-region builder: with only frame 1
-//populated it produces exactly the compact-testing-base template.
+//VERIFIED (issue #21; projector-verified 2026-12-12): build a
+//12-region .BIN from frames 1-12. Returns { bin, totals }. Throws
+//an Error on capacity overflow — never a truncated file. Frames
+//with no encoded audio yet keep their audio pointer on Region 1
+//(see the anatomy comment above). This generalises the #20
+//one-region builder: with only frame 1 populated all 26 pointers
+//point to Region 1. The Ratadon 12-region output of this builder
+//is byte-for-byte the genoff-long file that played perfectly on
+//the projector.
 function buildTwelveRegionBin(frames) {
     const totals = computeBinTotals(frames);
     if (totals.totalBytes > CARTRIDGE_SIZE) {
@@ -124,10 +189,10 @@ function buildTwelveRegionBin(frames) {
             if (!frame || !frame.A1800) {
                 continue;
             }
-            running += frame.A1800.length + LIGHT_TABLE_SIZE;
+            running += frame.A1800.length + lightTableSize(frame.A1800);
             if (running > CARTRIDGE_SIZE && overflowFrame === null) {
                 overflowFrame = i + 1;
-                overflowFrameBytes = frame.A1800.length + LIGHT_TABLE_SIZE;
+                overflowFrameBytes = frame.A1800.length + lightTableSize(frame.A1800);
             }
         }
         const overflow = totals.totalBytes - CARTRIDGE_SIZE;
@@ -154,10 +219,16 @@ function buildTwelveRegionBin(frames) {
         const frame = frames[i];
         if (frame && frame.A1800) {
             regionOffsets.push(offset);
-            // The FULL .a18 WITH its 6-byte header, then blank lights.
+            // The FULL .a18 WITH its 6-byte header, then the
+            // generated lights-off table. The size field is written
+            // as frame_bytes + 2 (official convention, so the light
+            // table lands at pointer + field + 4); frame.A1800
+            // itself is not mutated.
             bin.set(frame.A1800, offset);
-            bin.set(BLANK_LIGHTS, offset + frame.A1800.length);
-            offset += frame.A1800.length + LIGHT_TABLE_SIZE;
+            view.setUint32(offset, view.getUint32(offset, true) + 2, true);
+            const lightTable = buildLightsOffTable(frame.A1800);
+            bin.set(lightTable, offset + frame.A1800.length);
+            offset += frame.A1800.length + lightTable.length;
         } else {
             // No audio in this frame yet: point at Region 1, do not
             // renumber the regions after it.

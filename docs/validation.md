@@ -1,11 +1,11 @@
-# .BIN validation (issue #20)
+# .BIN validation (issues #20, #21)
 
 ## Anatomy — Mike, 2026-12-06, tested by him
 
 Pointer count is `2 + (12 * 2) = 26` pointers:
 
 - 2 test pointers that never run — point both to Region 1 to save space.
-- Then 12 audio files (+ light tables; blank lights are just the start/stop codes).
+- Then 12 audio files, each followed by its light table.
 - Then 12 more test audios, also linkable all to Region 1.
 - Region 1 sits right after Segment 1.
 - Fill the remaining space after the 12 good regions with `0xFF`.
@@ -20,12 +20,61 @@ Pointer count is `2 + (12 * 2) = 26` pointers:
 Findings, all checked byte-by-byte in Python against those files:
 
 - Segment 1 is 108 bytes (`0x6C`): 4 magic bytes + 26 × 4-byte little-endian pointers.
-- Magic byte 0 is `0x1A` in every official dump. Magic byte 2 varies across official dumps (`0x0B`–`0x58`); `0x0C` is from `sine-test-mvp.bin`. The first 4 bytes can be `00 00 00 00` and still function (Mike, tested — `compact-testing-base.bin` does exactly this).
-- A region in the `.BIN` is the **full `.a18` file WITH its 6-byte header** (at `0x6C` in the golden files the `.a18` header is present, e.g. Pokey `ca 23 00 00 80 3e`, sine `28 00 00 00 80 3e`), followed by a 6-byte blank light table `04 f0 00 04 f1 00` (`blank-lights.bin`).
-- In `compact-testing-base.bin`, all 26 pointers are `0x6C`, then the `.a18` + blank lights, then `0xFF` fill to the end of the 1 MiB file.
-- In `sine-test-mvp.bin`, pointers 14–25 all point to the last populated region (`0x573C`), and in Pokey pointers 14–25 are 12 more `.a18` files (test audios) — confirming the 2 + 12 + 12 = 26 structure.
+- Magic byte 0 is `0x1A` in every official dump. Magic byte 2 is a cartridge/series ID (varies `0x0B`–`0x58` across official dumps, grouped by series); `0x0C` is from `sine-test-mvp.bin`. The first 4 bytes can be `00 00 00 00` and still function (Mike, tested — `compact-testing-base.bin` does exactly this).
+- A region in the `.BIN` is the **full `.a18` file WITH its 6-byte header** (at `0x6C` in the golden files the `.a18` header is present, e.g. Pokey `ca 23 00 00 80 3e`, sine `28 00 00 00 80 3e`), followed by its light table.
+- **Length-field convention:** in every official region the `.a18` size field is `frame_bytes + 2` (not `frame_bytes` exactly, as in standalone John-K `.a18` files), and the light table sits at `pointer + field + 4`, with zero gap before the next pointer (verified on all 132 official story regions across 11 dumps). The builder writes the field with the +2; the stored `frame.A1800` is not mutated.
+- In `compact-testing-base.bin`, all 26 pointers are `0x6C`, then the `.a18` + light table, then `0xFF` fill to the end of the 1 MiB file.
+- In `sine-test-mvp.bin`, pointers 14–25 all point to the last populated region (`0x573C`), and in Pokey pointers 14–25 are 12 more `.a18` files (test audios) — confirming the 2 + 12 + 12 = 26 structure. Pointers 0/1 in officials point to Segment 2 (two audio-only regions, no light tables, byte-identical across dumps); our builds point them at Region 1, which plays fine.
+
+## Light tables — blank tables crash; generated long off-tables work
+
+Light-table entry format, decoded from the official dumps (144 tables):
+entries are `[duration][(opcode, value) × duration/4]`, durations seen
+only {4, 8, 12, 16}; opcodes {0x80, 0x81, 0x82} are three brightness
+channels (0–255), 0xf0 = all off, 0xf1 = end. Every official table
+starts with `(4, [(0xf0, 0)])`, and a trailing `00` pad byte appears
+exactly when the entry count is odd (144/144). Lights are anchored to
+the end of the audio — their start time is retroactively calculated
+from the audio end (John-K's finding, consistent with our tests).
+
+Projector tests, 2026-12-06 to 2026-12-12 (Mike flashing test files):
+
+- 12-region Ratadon with **blank 6-byte light tables** (`04 f0 00 04 f1 00`,
+  start/stop only) **crashed halfway through Region 1**. The one-region
+  version played perfectly — the `0xFF` runoff after Region 1 saves it.
+- The +2 length-field convention alone did **not** fix the crash (same spot).
+- Official Pokey audio with all 12 light tables blanked **crashed when the
+  lights were due to start** — blank tables crash official audio too. The
+  firmware reads past the end of a short table into the next region's bytes.
+- Ratadon with real light tables copied from the Cricket cartridge played
+  **perfectly, lights working** — audio, pointers, and layout were never
+  the problem.
+- A generated lights-off table at ~1 tick per audio frame played the full
+  first slide, then flickered and **crashed at the transition** — table
+  exhaustion at the region boundary.
+- A generated lights-off table at **8 ticks per audio frame**
+  (`ratadon-12region-genoff-long.bin`) played **perfectly** — no lights,
+  no crashes, perfect audio and transitions. The same design with an
+  82.5-second region (`rfm-long-genoff.bin`, RFM 4,124 frames as Region 1,
+  Ratadon r1–r11 after it) also played **perfectly**. The proportional
+  rule is proven from 214 to 4,124 frames.
+
+The builder therefore generates, per populated region, a lights-off
+table at 8 ticks per audio frame:
+
+- `n_off = ceil(8 × frames / 4)` entries of `04 f0 00` (off), then one
+  `04 f1 00` end entry, then a `00` pad byte if the total entry count
+  (`n_off + 1`) is odd. With `n_off = 2 × frames` the entry count is
+  always odd, so the pad always applies; the general rule is kept in code.
+- Table size = `6 × frames + 4` bytes — 6 table bytes per 40 audio bytes,
+  ~15% overhead. A really long slide needs its table scaled with it;
+  that is what the proportional rule does.
+- Real light shows are issue #22; until then the lights simply stay off.
 
 ## Validation of the #20 builder (`web/script.js`, `buildOneRegionBin`)
+
+Historical — superseded by the #21 12-region builder below, which
+generalises it (one region populated = all 26 pointers to Region 1).
 
 Run in Node against the builder extracted from `web/script.js`:
 
@@ -36,34 +85,40 @@ Run in Node against the builder extracted from `web/script.js`:
 - Everything after that is `0xFF`.
 - Building with `blank-audio.bin` reproduces `compact-testing-base.bin` byte-for-byte **except 2 bytes**: offsets 0 and 2, the magic bytes (`1a 00 0c 00` vs `00 00 00 00`) — which Mike tested as functionally irrelevant.
 - `buildOneRegionBin` returns `null` (and Compile Data logs an error and downloads nothing) when frame 1 has no encoded audio.
+- Projector: the one-region Ratadon file built this way played perfectly (2026-12-06).
 
 ## Capacity and the #21 builder (`web/script.js`, `buildTwelveRegionBin`)
 
 Capacity limits, recorded as part of finishing #21 (the issue asked for
-the real numbers):
+the real numbers), recomputed with the generated light tables:
 
 - The cartridge is 1,048,576 bytes total. Segment 1 takes 108 bytes, so
   1,048,468 bytes are left for audio + lights.
 - There is **no fixed per-region cap** in this layout — regions are
-  sequential, so only the total matters. A single region could hold at
-  most 1,048,462 bytes of `.a18` plus its 6-byte light table, which is
-  about 524 seconds of audio at 16 kbps (1,048,462 / 40 bytes per frame
-  = 26,211 frames × 20 ms).
+  sequential, so only the total matters. Each audio frame costs 46 bytes
+  all-in (40 audio + 6 light table), plus 10 fixed bytes per populated
+  region (6-byte `.a18` header + 4 table bytes). A single region could
+  hold at most 22,792 frames, about 456 seconds of audio at 16 kbps
+  (108 + 10 + 46 × 22,792 = 1,048,550 ≤ 1,048,576). Across 12 regions the
+  cartridge holds roughly 7.6 minutes of audio with lights-off tables.
 - Summary-panel totals on a successful compile: template 108 bytes,
-  audio = sum of the `.a18` lengths, lights = 6 bytes per populated
-  region, total = template + audio + lights. The remaining `0xFF` fill
-  is not counted as data. The Total counter shows that data total; the
-  1,048,576-byte figure is the cartridge capacity, not the data total.
+  audio = sum of the `.a18` lengths, lights = sum of the generated
+  light-table sizes, total = template + audio + lights. The remaining
+  `0xFF` fill is not counted as data. The Total counter shows that data
+  total; the 1,048,576-byte figure is the cartridge capacity, not the
+  data total.
 
-Ratadon test case (12 segmented files, `data/audio/ratadon/r1.a18`–`r12.a18`):
+Ratadon test case (12 segmented files, `data/audio/ratadon/r1.a18`–`r12.a18`,
+9,041 frames total):
 
-- Audio 361,712 bytes, lights 72 bytes, template 108 bytes,
-  total 361,892 bytes, `0xFF` fill 686,684 bytes.
-- The builder output is byte-for-byte identical to the `ratadon.ltsdm`
-  emailed to Mike on 2026-12-06 (same layout, built locally from the
-  same files). With only frame 1 populated it is byte-for-byte
-  identical to the emailed `ratadon-region1.bin` — the #20 one-region
-  template is the 12-region builder with one region populated.
+- Audio 361,712 bytes, lights 54,294 bytes, template 108 bytes,
+  total 416,114 bytes, `0xFF` fill 632,462 bytes.
+- The builder output is **byte-for-byte identical** to
+  `ratadon-12region-genoff-long.bin`, the file that played perfectly on
+  the projector on 2026-12-12 (verified in Node, builder extracted from
+  `web/script.js`). With only frame 1 populated, all 26 pointers are
+  `0x6C` and the totals are template 108 + audio 8,566 + lights 1,288
+  = 9,962 bytes.
 
 Overflow behaviour (verified in Node, extracted builder):
 
@@ -72,16 +127,20 @@ Overflow behaviour (verified in Node, extracted builder):
   and nothing is downloaded. The Compile Data button shows the error
   in an alert and logs it.
 - Test: frame 5 replaced with a 900,000-byte `.a18` gives a total of
-  1,213,046 bytes, 164,470 bytes over capacity; the error names frame 7
-  (37,692 bytes) as the first frame that pushes the running total over,
-  which is correct — frame 5 alone (running total 980,298 bytes) does
-  not overflow, frame 6 takes it to 1,022,470, and frame 7 to 1,060,162.
+  1,394,936 bytes, 346,360 bytes over capacity; the error names frame 5
+  (1,034,998 bytes including its light table) as the first frame that
+  pushes the running total over.
 - Frames with no encoded audio yet keep their audio pointer on Region 1
   (never a dangling pointer, regions never renumbered).
+- Empty build (no frames populated): totals 108 bytes, still a valid
+  1,048,576-byte file.
 
 ## Still unverified
 
-- The meaning of magic byte 2 (varies `0x0B`–`0x58` across official dumps) is unknown; `0x0C` from `sine-test-mvp.bin` is used as the default.
-- A one-region `.BIN` built by this code has not yet been flashed / played on the projector — that is the real-world check for #20's done-when, to be done by Mike with a known WAV (Ratadon Region 1: expect the `.a18` bytes in the `.BIN` to match the pre-encoded `.a18`).
-- A 12-region `.BIN` built by this code has not yet been flashed / played on the projector either — the same real-world check applies to #21, with the Ratadon 12-region file.
+- The exact light-table exhaustion threshold for generated off-tables
+  (somewhere between ~1 and 8 ticks per frame; official tables with real
+  brightness content survive at far lower ratios). 8 ticks per frame is
+  proven and cheap, so it is the rule; bisecting is optional.
+- Real light shows (#22): generating brightness entries correlated with
+  playback, instead of the lights-off placeholder.
 - The Python oracle `src/ltsdm_compiler.py` does **not** match this layout (12-entry pointer table, raw PCM at offset 48, no Segment 1) and must not be used as the reference for `.BIN` assembly; the golden files above are the reference.
