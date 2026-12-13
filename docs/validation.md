@@ -56,19 +56,31 @@ Projector tests, 2026-12-06 to 2026-12-12 (Mike flashing test files):
   (`ratadon-12region-genoff-long.bin`) played **perfectly** — no lights,
   no crashes, perfect audio and transitions. The same design with an
   82.5-second region (`rfm-long-genoff.bin`, RFM 4,124 frames as Region 1,
-  Ratadon r1–r11 after it) also played **perfectly**. The proportional
-  rule is proven from 214 to 4,124 frames.
+  Ratadon r1–r11 after it) also played **perfectly**.
+- Discriminating tests (2026-12-12) pinned the rule down further. A
+  **brightness-entry** table at ~1 tick per frame (`ratadon-genbright-1x.bin`,
+  same entry count/ticks/sizes as the ~1× off-table, only the content
+  different) played the full first slide — red light on about a second
+  after the audio started, so channel `0x80` is red and one tick is
+  roughly 15 ms (eyeball timing) — then flickered and **crashed at the
+  transition**: content does not matter, table length does. Generated
+  off-tables at **4 ticks per frame** (`ratadon-genoff-4x.bin`) and at
+  **2 ticks per frame** (`ratadon-genoff-2x.bin`) both played **fine**,
+  and 2 ticks per frame with the 82.5-second RFM region
+  (`rfm-genoff-2x.bin`) also played **completely fine**. The exhaustion
+  threshold for generated tables is therefore between 1 and 2 ticks per
+  frame; 8× remains proven-safe, and 2× is chosen for capacity. The
+  proportional rule is proven from 214 to 4,124 frames.
 
 The builder therefore generates, per populated region, a lights-off
-table at 8 ticks per audio frame:
+table at 2 ticks per audio frame:
 
-- `n_off = ceil(8 × frames / 4)` entries of `04 f0 00` (off), then one
+- `n_off = ceil(2 × frames / 4)` entries of `04 f0 00` (off), then one
   `04 f1 00` end entry, then a `00` pad byte if the total entry count
-  (`n_off + 1`) is odd. With `n_off = 2 × frames` the entry count is
-  always odd, so the pad always applies; the general rule is kept in code.
-- Table size = `6 × frames + 4` bytes — 6 table bytes per 40 audio bytes,
-  ~15% overhead. A really long slide needs its table scaled with it;
-  that is what the proportional rule does.
+  (`n_off + 1`) is odd. Table size = `3 × (n_off + 1) + (pad ? 1 : 0)`
+  bytes — about 1.5 table bytes per 40 audio bytes, ~3.75% overhead.
+  A really long slide needs its table scaled with it; that is what the
+  proportional rule does.
 - Real light shows are issue #22; until then the lights simply stay off.
 
 ## Validation of the #20 builder (`web/script.js`, `buildOneRegionBin`)
@@ -95,12 +107,12 @@ the real numbers), recomputed with the generated light tables:
 - The cartridge is 1,048,576 bytes total. Segment 1 takes 108 bytes, so
   1,048,468 bytes are left for audio + lights.
 - There is **no fixed per-region cap** in this layout — regions are
-  sequential, so only the total matters. Each audio frame costs 46 bytes
-  all-in (40 audio + 6 light table), plus 10 fixed bytes per populated
-  region (6-byte `.a18` header + 4 table bytes). A single region could
-  hold at most 22,792 frames, about 456 seconds of audio at 16 kbps
-  (108 + 10 + 46 × 22,792 = 1,048,550 ≤ 1,048,576). Across 12 regions the
-  cartridge holds roughly 7.6 minutes of audio with lights-off tables.
+  sequential, so only the total matters. Each audio frame costs about
+  41.5 bytes all-in (40 audio + ~1.5 light table), plus a few fixed
+  bytes per populated region (6-byte `.a18` header + end entry/pad).
+  A single region could hold at most 25,264 frames, about 505 seconds
+  of audio at 16 kbps. Across 12 regions the cartridge holds roughly
+  8.4 minutes of audio with lights-off tables.
 - Summary-panel totals on a successful compile: template 108 bytes,
   audio = sum of the `.a18` lengths, lights = sum of the generated
   light-table sizes, total = template + audio + lights. The remaining
@@ -111,14 +123,14 @@ the real numbers), recomputed with the generated light tables:
 Ratadon test case (12 segmented files, `data/audio/ratadon/r1.a18`–`r12.a18`,
 9,041 frames total):
 
-- Audio 361,712 bytes, lights 54,294 bytes, template 108 bytes,
-  total 416,114 bytes, `0xFF` fill 632,462 bytes.
+- Audio 361,712 bytes, lights 13,608 bytes, template 108 bytes,
+  total 375,428 bytes, `0xFF` fill 673,148 bytes.
 - The builder output is **byte-for-byte identical** to
-  `ratadon-12region-genoff-long.bin`, the file that played perfectly on
-  the projector on 2026-12-12 (verified in Node, builder extracted from
+  `ratadon-genoff-2x.bin`, the file that played fine on the projector
+  on 2026-12-12 (verified in Node, builder extracted from
   `web/script.js`). With only frame 1 populated, all 26 pointers are
-  `0x6C` and the totals are template 108 + audio 8,566 + lights 1,288
-  = 9,962 bytes.
+  `0x6C` and the totals are template 108 + audio 8,566 + lights 324
+  = 8,998 bytes.
 
 Overflow behaviour (verified in Node, extracted builder):
 
@@ -127,8 +139,8 @@ Overflow behaviour (verified in Node, extracted builder):
   and nothing is downloaded. The Compile Data button shows the error
   in an alert and logs it.
 - Test: frame 5 replaced with a 900,000-byte `.a18` gives a total of
-  1,394,936 bytes, 346,360 bytes over capacity; the error names frame 5
-  (1,034,998 bytes including its light table) as the first frame that
+  1,258,500 bytes, 209,924 bytes over capacity; the error names frame 6
+  (43,750 bytes including its light table) as the first frame that
   pushes the running total over.
 - Frames with no encoded audio yet keep their audio pointer on Region 1
   (never a dangling pointer, regions never renumbered).
@@ -137,10 +149,11 @@ Overflow behaviour (verified in Node, extracted builder):
 
 ## Still unverified
 
-- The exact light-table exhaustion threshold for generated off-tables
-  (somewhere between ~1 and 8 ticks per frame; official tables with real
-  brightness content survive at far lower ratios). 8 ticks per frame is
-  proven and cheap, so it is the rule; bisecting is optional.
+- The exact light-table exhaustion threshold for generated tables
+  (between 1 and 2 ticks per frame; official tables survive at lower
+  ratios, e.g. Pokey Region 1 at 0.9 ticks/frame, so entry structure
+  likely matters too). 2 ticks per frame is proven across 214–4,124
+  frames and is the rule; bisecting further is optional.
 - Real light shows (#22): generating brightness entries correlated with
   playback, instead of the lights-off placeholder.
 - The Python oracle `src/ltsdm_compiler.py` does **not** match this layout (12-entry pointer table, raw PCM at offset 48, no Segment 1) and must not be used as the reference for `.BIN` assembly; the golden files above are the reference.

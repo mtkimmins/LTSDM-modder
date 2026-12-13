@@ -58,9 +58,10 @@ const audioInput = document.getElementById("audio-input");
 //   reads past the end of a short table into the next region's
 //   bytes (projector tests 2026-12-06 to 2026-12-12 — blank tables
 //   crashed Ratadon and official Pokey audio; a ~1-tick-per-frame
-//   generated table crashed at the region transition; the
-//   8-ticks-per-frame table below played perfectly, including an
-//   82.5-second region). Every region therefore gets a generated
+//   generated table crashed at the region transition, brightness
+//   content or not; 2 ticks per frame played perfectly, including
+//   an 82.5-second region — the threshold is between 1 and 2).
+//   Every region therefore gets a generated
 //   lights-off table proportional to its audio length.
 // - Pointer table: indices 0-1 (test) point to Region 1, indices
 //   2-13 point to the 12 audio regions in order, indices 14-25
@@ -80,17 +81,18 @@ const audioInput = document.getElementById("audio-input");
 // Segment 1 takes 108 bytes, so 1,048,468 bytes are left for audio +
 // lights. There is no fixed per-region cap in this layout — regions
 // are sequential, so only the total matters. The generated light
-// table costs 6 bytes per audio frame against 40 bytes of audio
-// (~15% overhead), plus 4 fixed bytes per region, so each frame
-// costs 46 bytes all-in. A single region could hold at most 22,792
-// frames (about 456 seconds of audio at 16 kbps). See
+// table costs about 1.5 bytes per audio frame against 40 bytes of
+// audio (~3.75% overhead), plus a few fixed bytes per region, so
+// each frame costs about 41.5 bytes all-in. A single region could
+// hold at most 25,264 frames (about 505 seconds of audio at
+// 16 kbps); across 12 regions, roughly 8.4 minutes. See
 // docs/validation.md.
 const CARTRIDGE_SIZE = 1048576;
 const POINTER_COUNT = 26;
 const SEGMENT_1_MAGIC = [0x1a, 0x00, 0x0c, 0x00];
 const REGION_1_OFFSET = 0x6c; // 108 = 4 magic + 26 * 4 pointer bytes
 const SEGMENT_1_SIZE = REGION_1_OFFSET; // Segment 1 is 108 bytes
-const LIGHT_TICKS_PER_FRAME = 8; // projector-verified 2026-12-12
+const LIGHT_TICKS_PER_FRAME = 2; // projector-verified 2026-12-12
 
 //////////////////////////////////////////
 //      VARIABLES
@@ -104,16 +106,19 @@ let frame_elements = [];
 ///////////////////////////////////////////
 //compiling
 //VERIFIED (projector, 2026-12-12): generated lights-off table for
-//one region, at 8 ticks per audio frame. Entry format decoded from
+//one region, at 2 ticks per audio frame. Entry format decoded from
 //the official dumps: entries are [duration][(opcode, value) x
 //duration/4]; 0xf0 = all lights off, 0xf1 = end; a trailing 0x00
 //pad byte appears when the entry count is odd (144/144 official
 //tables). So the table is repeated [0x04, 0xf0, 0x00] off entries,
 //then one [0x04, 0xf1, 0x00] end entry, then the pad if needed.
 //A blank start/stop-only table crashes the projector (the firmware
-//reads past the end of a short table); this long table played
-//perfectly in the genoff-long Ratadon test and the 82.5-second RFM
-//test, transitions included. Real light shows (#22) replace this
+//reads past the end of a short table), and so does a ~1-tick-per-
+//frame table, brightness content or not. At 2 ticks per frame it
+//played perfectly in the genoff-2x Ratadon test and the
+//82.5-second rfm-genoff-2x test, transitions included (8 ticks per
+//frame also works; 2 is chosen for capacity). Real light shows
+//(#22) replace this
 //placeholder later; until then lights simply stay off.
 function audioFrameCount(a1800) {
     // .a18 = 6-byte header + 40-byte frames at 16 kbps.
@@ -121,10 +126,12 @@ function audioFrameCount(a1800) {
 }
 
 function lightTableSize(a1800) {
-    // n_off = ceil(8 * frames / 4) = 2 * frames off entries at
-    // 3 bytes each, + 3-byte end entry, + 1 pad byte (entry count
-    // 2 * frames + 1 is always odd, so the pad always applies).
-    return 6 * audioFrameCount(a1800) + 4;
+    // n_off = ceil(2 * frames / 4) off entries at 3 bytes each,
+    // + 3-byte end entry, + 1 pad byte when the entry count
+    // (n_off + 1) is odd.
+    const offEntries = Math.ceil(LIGHT_TICKS_PER_FRAME * audioFrameCount(a1800) / 4);
+    const entryCount = offEntries + 1; // + the end entry
+    return 3 * entryCount + (entryCount % 2 === 1 ? 1 : 0);
 }
 
 function buildLightsOffTable(a1800) {
